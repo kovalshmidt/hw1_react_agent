@@ -2,7 +2,10 @@
 import pytest
 from pydantic import ValidationError
 
-from tools import BalancesInput, ConvertInput,  get_balances, convert_currency
+from tools import (
+    BalancesInput, CashflowInput, ConvertInput,
+    convert_currency, get_balances, get_cashflow_summary,
+)
 
 
 # get_balances: успішні виклики
@@ -108,3 +111,59 @@ def test_convert_missing_field():
     """LLM «забула» передати обов'язкове поле — помилка."""
     with pytest.raises(ValidationError):
         ConvertInput(amount=100, from_currency="USD")  # немає to_currency
+
+
+# ══ get_cashflow_summary: успішні виклики
+
+def test_cashflow_default_three_months():
+    """За замовчуванням — 3 останні місяці (вересень–листопад)."""
+    result = get_cashflow_summary.invoke({})
+    assert "2026-09 — 2026-11 (3 міс.)" in result
+    assert "Відкладено: 100,200 UAH (у середньому 33,400 UAH/міс.)" in result
+
+
+def test_cashflow_six_months():
+    """Усі 6 місяців — інше середнє відкладання."""
+    result = get_cashflow_summary.invoke({"months": 6})
+    assert "Відкладено: 188,200 UAH (у середньому 31,367 UAH/міс.)" in result
+
+
+def test_cashflow_categories_sorted_desc():
+    """Категорії відсортовані від найбільших: Житло вище за Продукти."""
+    result = get_cashflow_summary.invoke({})
+    assert result.index("- Житло") < result.index("- Продукти")
+
+
+def test_cashflow_category_case_insensitive():
+    """'продукти' малими літерами — знаходить категорію 'Продукти'."""
+    result = get_cashflow_summary.invoke({"category": "продукти"})
+    assert "Категорія: Продукти" in result
+    assert "Всього: 30,800 UAH" in result
+
+
+def test_cashflow_category_typographic_apostrophe():
+    """'Здоров’я' з типографським апострофом ’ — теж працює."""
+    result = get_cashflow_summary.invoke({"category": "Здоров’я"})
+    assert "Категорія: Здоров'я" in result
+    assert "Всього: 5,600 UAH" in result
+
+
+def test_cashflow_category_returns_original_name():
+    """Валідатор повертає назву саме так, як вона записана в даних."""
+    schema = CashflowInput(category="  ПРОДУКТИ  ")
+    assert schema.category == "Продукти"
+
+
+# ══ get_cashflow_summary: валідація (неуспішні виклики)
+
+@pytest.mark.parametrize("bad_months", [0, -1, 7])
+def test_cashflow_invalid_months(bad_months):
+    """Місяців менше 1 або більше, ніж є в даних, — помилка."""
+    with pytest.raises(ValidationError, match="Кількість місяців має бути від 1 до 6"):
+        CashflowInput(months=bad_months)
+
+
+def test_cashflow_unknown_category():
+    """Категорії немає в даних — помилка зі списком доступних."""
+    with pytest.raises(ValidationError, match="Невідома категорія"):
+        CashflowInput(category="Подорожі")

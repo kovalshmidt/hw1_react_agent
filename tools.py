@@ -1,9 +1,9 @@
 """Інструменти (tools) фінансового помічника з Pydantic-схемами."""
 from langchain_core.tools import tool
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator, ValidationError
 
 from data import (ACCOUNT_TYPES, ACCOUNTS, SUPPORTED_CURRENCIES, 
-                  EXCHANGE_RATES)
+                  EXCHANGE_RATES, EXPENSE_CATEGORIES, MONTHLY_CASHFLOW)
 
 
 # ══ Tool 1: get_balances
@@ -169,3 +169,150 @@ def convert_currency(amount: float, from_currency: str, to_currency: str) -> str
         f"{amount:,.2f} {from_currency} = {result:,.2f} {to_currency} "
         f"(курс: 1 {from_currency} = {rate:.4f} {to_currency})"
     )
+
+
+# ══ Tool 3: get_cashflow_summary
+# Скільки місяців є в даних — обмеження для параметра months
+MAX_MONTHS = len(MONTHLY_CASHFLOW)
+
+
+class CashflowInput(BaseModel):
+    """Параметри для аналізу доходів і витрат."""
+
+    months: int = Field(
+        default=3,
+        description=(
+            f"Кількість останніх місяців для аналізу, від 1 до {MAX_MONTHS}. "
+            "За замовчуванням 3."
+        ),
+    )
+    category: str | None = Field(
+        default=None,
+        description=(
+            "Категорія витрат для детального аналізу: "
+            f"{', '.join(sorted(EXPENSE_CATEGORIES))}. "
+            "Не вказуйте, щоб отримати загальний огляд усіх доходів і витрат."
+        ),
+    )
+
+    @field_validator("months")
+    @classmethod
+    def validate_months(cls, v: int) -> int:
+        if not 1 <= v <= MAX_MONTHS:
+            raise ValueError(
+                f"Кількість місяців має бути від 1 до {MAX_MONTHS}, отримано: {v}. "
+                f"Доступні дані лише за останні {MAX_MONTHS} міс."
+            )
+        return v
+
+    @field_validator("category")
+    @classmethod
+    def validate_category(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        # Типографський апостроф ’ → звичайний ', щоб "Здоров’я" теж спрацювало
+        normalized = v.strip().replace("’", "'").lower()
+        for original in EXPENSE_CATEGORIES:
+            if original.lower() == normalized:
+                return original
+        raise ValueError(
+            f"Невідома категорія '{v}'. "
+            f"Доступні: {', '.join(sorted(EXPENSE_CATEGORIES))}"
+        )
+
+
+@tool(args_schema=CashflowInput)
+def get_cashflow_summary(months: int = 3, category: str | None = None) -> str:
+    """Проаналізувати доходи, витрати та заощадження за останні місяці.
+
+    Використовуйте, коли користувач питає:
+    - скільки він заробляє, витрачає або відкладає;
+    - на що витрачає найбільше;
+    - скільки витрачає на конкретну категорію (наприклад, продукти).
+
+    Повертає СЕРЕДНЄ ВІДКЛАДАННЯ ЗА МІСЯЦЬ — саме це число слід
+    передавати як monthly_contribution в інструмент forecast_savings.
+    Усі суми — у гривнях (UAH).
+
+    Args:
+        months: Кількість останніх місяців (1–6), за замовчуванням 3.
+        category: Категорія витрат для деталізації або None — загальний огляд.
+
+    Returns:
+        Підсумки доходів, витрат і заощаджень або деталі однієї категорії.
+    """
+    # Останні N місяців (дані відсортовані від старих до нових)
+    period = MONTHLY_CASHFLOW[-months:]
+    period_label = f"Період: {period[0]['month']} — {period[-1]['month']} ({months} міс.)"
+
+    # Підсумовуємо витрати за кожною категорією
+    expenses_by_category: dict[str, float] = {}
+    for month in period:
+        for cat, amount in month["expenses"].items():
+            expenses_by_category[cat] = expenses_by_category.get(cat, 0) + amount
+    total_expenses = sum(expenses_by_category.values())
+
+    # ── Режим 1: деталі однієї категорії
+    if category is not None:
+        cat_total = expenses_by_category.get(category, 0)
+        share = cat_total / total_expenses * 100 if total_expenses else 0
+        by_month = ", ".join(
+            f"{m['month']}: {m['expenses'].get(category, 0):,} UAH" for m in period
+        )
+        return (
+            f"Категорія: {category}\n"
+            f"{period_label}\n"
+            f"Всього: {cat_total:,} UAH (у середньому {cat_total / months:,.0f} UAH/міс.)\n"
+            f"Частка від усіх витрат: {share:.1f}%\n"
+            f"По місяцях: {by_month}"
+        )
+
+    # ── Режим 2: загальний огляд
+    total_income = sum(sum(m["income"].values()) for m in period)
+    total_saved = total_income - total_expenses
+
+    lines = [
+        period_label,
+        f"Доходи: {total_income:,} UAH (у середньому {total_income / months:,.0f} UAH/міс.)",
+        f"Витрати: {total_expenses:,} UAH (у середньому {total_expenses / months:,.0f} UAH/міс.)",
+        f"Відкладено: {total_saved:,} UAH (у середньому {total_saved / months:,.0f} UAH/міс.)",
+        "Витрати за категоріями (від найбільших):",
+    ]
+    for cat, amount in sorted(expenses_by_category.items(), key=lambda x: x[1], reverse=True):
+        lines.append(f"- {cat}: {amount:,} UAH ({amount / total_expenses * 100:.1f}%)")
+
+    return "\n".join(lines)
+
+
+# ── Швидка ручна перевірка ───────────────────────────────────────
+if __name__ == "__main__":
+
+    def try_invoke(tool_fn, args: dict) -> None:
+        """Викликати tool і надрукувати результат або помилку валідації."""
+        try:
+            print(tool_fn.invoke(args))
+        except ValidationError as e:
+            # .errors() — список помилок у вигляді словників; беремо текст першої
+            msg = e.errors()[0]["msg"].removeprefix("Value error, ")
+            print(f"!!! Помилка валідації: {msg}")
+        print()
+
+    print("═══ get_balances ═══")
+    try_invoke(get_balances, {})                                # усе
+    try_invoke(get_balances, {"currency": "usd"})               # мала літера → USD
+    try_invoke(get_balances, {"account_type": "cash"})          # лише готівка
+    try_invoke(get_balances, {"currency": "GBP"})               # ! непідтримувана валюта
+
+    print("═══ convert_currency ═══")
+    try_invoke(convert_currency, {"amount": 100, "from_currency": "USD", "to_currency": "UAH"})
+    try_invoke(convert_currency, {"amount": 100, "from_currency": "usd", "to_currency": "eur"})  # нормалізація
+    try_invoke(convert_currency, {"amount": -50, "from_currency": "USD", "to_currency": "UAH"})  # ! від'ємна сума
+    try_invoke(convert_currency, {"amount": 100, "from_currency": "USD", "to_currency": "usd"})  # ! однакові валюти
+    try_invoke(convert_currency, {"amount": 100, "from_currency": "GBP", "to_currency": "UAH"})  # ! GBP
+
+    print("═══ get_cashflow_summary ═══")
+    try_invoke(get_cashflow_summary, {})
+    try_invoke(get_cashflow_summary, {"months": 6})
+    try_invoke(get_cashflow_summary, {"category": "здоров’я"})
+    try_invoke(get_cashflow_summary, {"months": 7})            # !
+    try_invoke(get_cashflow_summary, {"category": "Подорожі"}) # !
