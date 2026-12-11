@@ -33,6 +33,8 @@ ACCOUNTS: list[dict] = [
     {"name": "Готівка EUR", "type": "cash", "currency": "EUR", "balance": 850},
 ]
 
+# Допустимі типи рахунків (для валідації)
+ACCOUNT_TYPES: set[str] = {acc["type"] for acc in ACCOUNTS}
 
 # ── Доходи та витрати по місяцях (у гривнях) ─────────────────────
 # Відсортовано від найстарішого до найновішого місяця
