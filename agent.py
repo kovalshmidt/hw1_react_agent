@@ -12,6 +12,7 @@ from tools import ALL_TOOLS
 from pydantic import BaseModel, Field
 from utils import extract_text
 from safety import SafetyGuard
+from logger import TrajectoryLogger, logged
 
 load_dotenv()
 
@@ -87,6 +88,7 @@ llm_with_tools = llm.bind_tools(ALL_TOOLS)
 
 
 # Вузол agent: LLM вирішує викликати tool чи відповісти
+@logged("agent")
 def agent_node(state: AgentState, config: RunnableConfig) -> dict:
     guard: SafetyGuard = config["configurable"]["guard"]
     step = state.get("step_count", 0)
@@ -137,7 +139,8 @@ def build_transcript(messages: list) -> str:
     return "\n\n".join(lines)
 
 
-def formatter_node(state: AgentState) -> dict:
+@logged("formatter")
+def formatter_node(state: AgentState, config: RunnableConfig) -> dict:
     """Перетворити фінальну відповідь агента на структуровану модель."""
     used_tools = list(dict.fromkeys(
         m.name for m in state["messages"] if isinstance(m, ToolMessage)
@@ -163,6 +166,15 @@ def formatter_node(state: AgentState) -> dict:
         )}
 
 
+tool_node = ToolNode(ALL_TOOLS, handle_tool_errors=True)
+
+
+@logged("tools")
+def tools_node(state: AgentState, config: RunnableConfig) -> dict:
+    """Виконати tool calls з останньої відповіді LLM."""
+    return tool_node.invoke(state, config)
+
+
 def should_continue(state: AgentState) -> Literal["tools", "formatter"]:
     last_msg = state["messages"][-1]
     if getattr(last_msg, "tool_calls", None):
@@ -174,7 +186,7 @@ def build_graph():
     graph = StateGraph(AgentState)
 
     graph.add_node("agent", agent_node)
-    graph.add_node("tools", ToolNode(ALL_TOOLS, handle_tool_errors=True))
+    graph.add_node("tools", tools_node)
     graph.add_node("formatter", formatter_node)
 
     graph.add_edge(START, "agent")
@@ -189,13 +201,17 @@ app = build_graph()
 
 
 def run_agent(query: str, guard: SafetyGuard | None = None) -> dict:
-    """Запустити агента на одному запиті та повернути фінальний стан."""
+    """Запустити агента на одному запиті та повернути фінальний стан з траєкторією."""
     guard = guard or SafetyGuard()
     guard.start()
-    return app.invoke(
+    logger = TrajectoryLogger(query)  # новий логер для кожного запуску
+
+    result = app.invoke(
         {"messages": [HumanMessage(content=query)], "step_count": 0, "stop_reason": None},
-        config={"configurable": {"guard": guard}, "recursion_limit": 50},
+        config={"configurable": {"guard": guard, "logger": logger}, "recursion_limit": 50},
     )
+    result["trajectory"] = logger.to_dict(stop_reason=result.get("stop_reason"))
+    return result
 
 
 def print_trajectory(result: dict) -> None:
@@ -227,6 +243,11 @@ if __name__ == "__main__":
         "Якщо відкладатиму стільки ж, як зараз, скільки матиму через рік "
         "на гривневому депозиті і на валютному? Що вигідніше?",
     ]
+    runs = []
     for i, query in enumerate(demo_queries, start=1):
-        print(f"\n{'═' * 70}\nПРИКЛАД {i}\n{'═' * 70}")
-        print_trajectory(run_agent(query))
+        print(f"\n{'=' * 70}\nПРИКЛАД {i}\n{'=' * 70}")
+        result = run_agent(query)
+        print_trajectory(result)
+        runs.append(result["trajectory"])
+
+    TrajectoryLogger.save(runs, "trajectory.json")
