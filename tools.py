@@ -412,6 +412,8 @@ def forecast_savings(monthly_contribution: float, option: str,
     return "\n".join(lines)
 
 
+ALL_TOOLS = [get_balances, convert_currency, get_cashflow_summary, forecast_savings]
+
 # ── Швидка ручна перевірка ───────────────────────────────────────
 if __name__ == "__main__":
 
