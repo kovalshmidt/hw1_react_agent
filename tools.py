@@ -2,8 +2,9 @@
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field, field_validator, model_validator, ValidationError
 
-from data import (ACCOUNT_TYPES, ACCOUNTS, SUPPORTED_CURRENCIES, 
-                  EXCHANGE_RATES, EXPENSE_CATEGORIES, MONTHLY_CASHFLOW)
+from data import (ACCOUNT_TYPES, ACCOUNTS, SUPPORTED_CURRENCIES,
+                  EXCHANGE_RATES, EXPENSE_CATEGORIES, MONTHLY_CASHFLOW, 
+                  SAVINGS_OPTIONS)
 
 
 # ══ Tool 1: get_balances
@@ -284,6 +285,133 @@ def get_cashflow_summary(months: int = 3, category: str | None = None) -> str:
     return "\n".join(lines)
 
 
+# ══ Tool 4: forecast_savings ═════════════════════════════════════
+
+MAX_FORECAST_MONTHS = 120  # 10 років — далі прогноз з фіксованою ставкою втрачає сенс
+
+# Опис варіантів для LLM: "'deposit_uah'. Депозит у гривні (13% річних), ..."
+_OPTIONS_DESCRIPTION = "; ".join(
+    f"'{key}' — {opt['name']} ({opt['annual_rate']:.1%} річних, {opt['currency']})"
+    for key, opt in SAVINGS_OPTIONS.items()
+)
+
+
+class ForecastInput(BaseModel):
+    """Параметри для прогнозу накопичень."""
+
+    initial_amount: float = Field(
+        default=0,
+        description="Початкова сума в гривнях (UAH), ≥ 0. Наприклад, поточні заощадження.",
+    )
+    monthly_contribution: float = Field(
+        description=(
+            "Сума, що додається щомісяця, у гривнях (UAH), ≥ 0. "
+            "Зазвичай це середнє відкладання з get_cashflow_summary."
+        ),
+    )
+    months: int = Field(
+        default=12,
+        description=f"Строк прогнозу в місяцях, від 1 до {MAX_FORECAST_MONTHS}.",
+    )
+    option: str = Field(
+        description=f"Варіант збереження коштів: {_OPTIONS_DESCRIPTION}.",
+    )
+
+    @field_validator("initial_amount", "monthly_contribution")
+    @classmethod
+    def validate_non_negative(cls, v: float) -> float:
+        if v < 0:
+            raise ValueError(f"Сума не може бути від'ємною, отримано: {v}")
+        return v
+
+    @field_validator("months")
+    @classmethod
+    def validate_months(cls, v: int) -> int:
+        if not 1 <= v <= MAX_FORECAST_MONTHS:
+            raise ValueError(
+                f"Строк прогнозу має бути від 1 до {MAX_FORECAST_MONTHS} міс. "
+                f"(максимум {MAX_FORECAST_MONTHS // 12} років), отримано: {v}"
+            )
+        return v
+
+    @field_validator("option")
+    @classmethod
+    def validate_option(cls, v: str) -> str:
+        v = v.strip().lower()
+        if v not in SAVINGS_OPTIONS:
+            raise ValueError(
+                f"Невідомий варіант '{v}'. Доступні: {', '.join(SAVINGS_OPTIONS)}"
+            )
+        return v
+
+    @model_validator(mode="after")
+    def something_to_forecast(self):
+        # Якщо немає ні початкової суми, ні внесків, тоді прогнозувати нічого
+        if self.initial_amount == 0 and self.monthly_contribution == 0:
+            raise ValueError(
+                "Початкова сума і щомісячний внесок дорівнюють 0 — прогнозувати нічого. "
+                "Вкажіть хоча б одне з них."
+            )
+        return self
+
+
+@tool(args_schema=ForecastInput)
+def forecast_savings(monthly_contribution: float, option: str,
+                     initial_amount: float = 0, months: int = 12) -> str:
+    """Спрогнозувати накопичення зі складним відсотком для одного варіанту збереження.
+
+    Використовуйте, коли користувач питає, скільки грошей він матиме
+    через певний час, або де вигідніше зберігати кошти. Щоб порівняти
+    кілька варіантів, викличте інструмент окремо для кожного з них.
+
+    Усі суми на вході — у гривнях (UAH). Для валютних варіантів
+    інструмент сам переведе їх у валюту за поточним курсом.
+    Щомісячний внесок зазвичай береться з get_cashflow_summary.
+
+    Args:
+        monthly_contribution: Щомісячний внесок у UAH (≥ 0).
+        option: Варіант: cash, deposit_uah, deposit_usd, bonds_uah.
+        initial_amount: Початкова сума в UAH (≥ 0), за замовчуванням 0.
+        months: Строк у місяцях (1–120), за замовчуванням 12.
+
+    Returns:
+        Підсумкова сума, загальні внески, нараховані відсотки та ризики варіанту.
+    """
+    opt = SAVINGS_OPTIONS[option]
+    currency = opt["currency"]
+    rate_to_uah = EXCHANGE_RATES[currency]
+
+    # Переводимо гривневі суми у валюту варіанту (для UAH курс = 1, нічого не зміниться)
+    initial = initial_amount / rate_to_uah
+    contribution = monthly_contribution / rate_to_uah
+
+    # Складний відсоток з щомісячною капіталізацією:
+    # щомісяця нараховуємо відсотки на баланс, потім додаємо внесок
+    monthly_rate = opt["annual_rate"] / 12
+    balance = initial
+    for _ in range(months):
+        balance = balance * (1 + monthly_rate) + contribution
+
+    total_contributed = initial + contribution * months
+    interest = balance - total_contributed
+
+    lines = [
+        f"Варіант: {opt['name']} ({opt['annual_rate']:.1%} річних, валюта {currency})",
+        f"Строк: {months} міс.",
+        f"Внесено всього: {total_contributed:,.2f} {currency}",
+        f"Підсумкова сума: {balance:,.2f} {currency}",
+        f"Нараховані відсотки: {interest:,.2f} {currency}",
+    ]
+    # Для валютних варіантів показуємо еквівалент у гривні щоб агент міг порівняти
+    if currency != "UAH":
+        lines.append(
+            f"Еквівалент у гривні за поточним курсом: {balance * rate_to_uah:,.2f} UAH "
+            f"(курс 1 {currency} = {rate_to_uah} UAH; майбутній курс може відрізнятися)"
+        )
+    lines.append(f"Ризики: {opt['risk']}")
+    return "\n".join(lines)
+
+
 # ── Швидка ручна перевірка ───────────────────────────────────────
 if __name__ == "__main__":
 
@@ -316,3 +444,10 @@ if __name__ == "__main__":
     try_invoke(get_cashflow_summary, {"category": "здоров’я"})
     try_invoke(get_cashflow_summary, {"months": 7})            # !
     try_invoke(get_cashflow_summary, {"category": "Подорожі"}) # !
+
+    print("═══ forecast_savings ═══")
+    try_invoke(forecast_savings, {"initial_amount": 120000, "monthly_contribution": 33400, "option": "deposit_uah"})
+    try_invoke(forecast_savings, {"initial_amount": 120000, "monthly_contribution": 33400, "option": "deposit_usd"})
+    try_invoke(forecast_savings, {"monthly_contribution": 33400, "option": "crypto"})     # ❌
+    try_invoke(forecast_savings, {"monthly_contribution": 0, "option": "cash"})           # ❌
+    try_invoke(forecast_savings, {"monthly_contribution": 1000, "months": 600, "option": "cash"})  # ❌
