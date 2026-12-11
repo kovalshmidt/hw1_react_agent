@@ -4,12 +4,14 @@ from typing import Annotated, Literal, TypedDict
 
 from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
 from tools import ALL_TOOLS
 from pydantic import BaseModel, Field
 from utils import extract_text
+from safety import SafetyGuard
 
 load_dotenv()
 
@@ -59,6 +61,10 @@ FORMATTER_PROMPT = """Нижче — розмова фінансового по�
 Сформуй фінальну відповідь:
 - answer: збережи всі цифри з чернетки, НЕ додавай нових фактів чи цифр;
 - confidence: оціни, наскільки відповідь підкріплена результатами інструментів.
+
+Якщо в розмові є повідомлення про зупинку (ліміт кроків, тайм-аут, зациклення):
+прямо скажи користувачу, що відповідь часткова, підсумуй те, що вдалося з'ясувати,
+і постав confidence не вище 0.6.
 """
 
 
@@ -67,6 +73,7 @@ class AgentState(TypedDict):
     messages: Annotated[list, operator.add]
     step_count: int
     final_answer: FinalAnswer | None
+    stop_reason: str | None
 
 
 # LLM з прив'язаними інструментами
@@ -80,14 +87,41 @@ llm_with_tools = llm.bind_tools(ALL_TOOLS)
 
 
 # Вузол agent: LLM вирішує викликати tool чи відповісти
-def agent_node(state: AgentState) -> dict:
-    # Системний промпт додаємо перед кожним викликом
+def agent_node(state: AgentState, config: RunnableConfig) -> dict:
+    guard: SafetyGuard = config["configurable"]["guard"]
+    step = state.get("step_count", 0)
+
+    # Перевірка 1: ліміт кроків і тайм-аут — ДО виклику LLM
+    reason = guard.check_before_step(step)
+    if reason:
+        return {
+            "messages": [AIMessage(content=guard.stop_message(reason))],
+            "step_count": step,
+            "stop_reason": reason,
+        }
+
     messages = [SystemMessage(content=SYSTEM_PROMPT)] + state["messages"]
-    response = llm_with_tools.invoke(messages)
-    return {
-        "messages": [response],
-        "step_count": state.get("step_count", 0) + 1,
-    }
+    try:
+        response = llm_with_tools.invoke(messages)
+    except Exception as e:
+        print(f"LLM недоступна ({type(e).__name__})")
+        return {
+            "messages": [AIMessage(content=guard.stop_message("llm_error"))],
+            "step_count": step + 1,
+            "stop_reason": "llm_error",
+        }
+
+    # Перевірка 2: зациклення — ДО виконання tool calls
+    if response.tool_calls:
+        reason = guard.check_tool_calls(response.tool_calls)
+        if reason:
+            return {
+                "messages": [AIMessage(content=guard.stop_message(reason))],
+                "step_count": step + 1,
+                "stop_reason": reason,
+            }
+
+    return {"messages": [response], "step_count": step + 1}
 
 
 def build_transcript(messages: list) -> str:
@@ -105,17 +139,28 @@ def build_transcript(messages: list) -> str:
 
 def formatter_node(state: AgentState) -> dict:
     """Перетворити фінальну відповідь агента на структуровану модель."""
-    structured_llm = llm.with_structured_output(LLMAnswer)
-    draft = structured_llm.invoke([
-        SystemMessage(content=FORMATTER_PROMPT),
-        HumanMessage(content=build_transcript(state["messages"])),
-    ])
-
     used_tools = list(dict.fromkeys(
         m.name for m in state["messages"] if isinstance(m, ToolMessage)
     ))
 
-    return {"final_answer": FinalAnswer(**draft.model_dump(), sources=used_tools)}
+    try:
+        structured_llm = llm.with_structured_output(LLMAnswer)
+        draft = structured_llm.invoke([
+            SystemMessage(content=FORMATTER_PROMPT),
+            HumanMessage(content=build_transcript(state["messages"])),
+        ])
+        return {"final_answer": FinalAnswer(**draft.model_dump(), sources=used_tools)}
+
+    except Exception as e:
+        print(f"⚠️ Formatter недоступний ({type(e).__name__}), використовую чернетку")
+        last_text = next(
+            (extract_text(m.content) for m in reversed(state["messages"])
+             if isinstance(m, AIMessage) and not m.tool_calls),
+            "Не вдалося сформувати відповідь.",
+        )
+        return {"final_answer": FinalAnswer(
+            answer=last_text, confidence=0.5, sources=used_tools,
+        )}
 
 
 def should_continue(state: AgentState) -> Literal["tools", "formatter"]:
@@ -143,12 +188,14 @@ def build_graph():
 app = build_graph()
 
 
-def run_agent(query: str) -> dict:
+def run_agent(query: str, guard: SafetyGuard | None = None) -> dict:
     """Запустити агента на одному запиті та повернути фінальний стан."""
-    return app.invoke({
-        "messages": [HumanMessage(content=query)],
-        "step_count": 0,
-    })
+    guard = guard or SafetyGuard()
+    guard.start()
+    return app.invoke(
+        {"messages": [HumanMessage(content=query)], "step_count": 0, "stop_reason": None},
+        config={"configurable": {"guard": guard}, "recursion_limit": 50},
+    )
 
 
 def print_trajectory(result: dict) -> None:
@@ -168,6 +215,8 @@ def print_trajectory(result: dict) -> None:
     print(f"\n💬 Відповідь:\n{final.answer}")
     print(f"\n📊 Впевненість: {final.confidence} | Джерела: {', '.join(final.sources)}")
     print(f"🔁 Кроків agent: {result['step_count']}")
+    if result.get("stop_reason"):
+        print(f"Причина зупинки: {result['stop_reason']}")
 
 
 # ── Демонстрація на кількох прикладах ────────────────────────────
