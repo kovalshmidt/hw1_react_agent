@@ -1,12 +1,12 @@
 """Інструменти (tools) фінансового помічника з Pydantic-схемами."""
 from langchain_core.tools import tool
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-from data import ACCOUNT_TYPES, ACCOUNTS, SUPPORTED_CURRENCIES
+from data import (ACCOUNT_TYPES, ACCOUNTS, SUPPORTED_CURRENCIES, 
+                  EXCHANGE_RATES)
 
 
-# ══ Tool 1: get_balances ═════════════════════════════════════════
-
+# ══ Tool 1: get_balances
 class BalancesInput(BaseModel):
     """Параметри для отримання залишків на рахунках."""
 
@@ -32,13 +32,8 @@ class BalancesInput(BaseModel):
         # None означає «без фільтра» — це допустимо
         if v is None:
             return None
-        # Нормалізуємо: " usd " → "USD"
-        v = v.strip().upper()
-        if v not in SUPPORTED_CURRENCIES:
-            raise ValueError(
-                f"Непідтримувана валюта '{v}'. "
-                f"Доступні: {', '.join(SUPPORTED_CURRENCIES)}"
-            )
+        v = _normalize_currency(v)
+
         return v
 
     @field_validator("account_type")
@@ -100,12 +95,77 @@ def get_balances(currency: str | None = None,
     return "\n".join(lines)
 
 
-# ── Швидка ручна перевірка ───────────────────────────────────────
-if __name__ == "__main__":
-    print(get_balances.invoke({}))                         # усе
-    print(get_balances.invoke({"currency": "usd"}))        # мала літера → нормалізується
-    print(get_balances.invoke({"account_type": "cash"}))   # лише готівка
-    try:
-        get_balances.invoke({"currency": "GBP"})           # має впасти
-    except Exception as e:
-        print(f"Очікувана помилка валідації: {e}")
+# ══ Tool 2: convert_currency
+class ConvertInput(BaseModel):
+    """Параметри для конвертації валюти."""
+
+    amount: float = Field(
+        description="Сума для конвертації у валюті from_currency. Має бути більше 0.",
+    )
+    from_currency: str = Field(
+        description="Код валюти, З якої конвертуємо: UAH, USD або EUR.",
+    )
+    to_currency: str = Field(
+        description="Код валюти, В яку конвертуємо: UAH, USD або EUR.",
+    )
+
+    @field_validator("amount")
+    @classmethod
+    def validate_amount(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError(f"Сума має бути більше 0, отримано: {v}")
+        return v
+
+    @field_validator("from_currency", "to_currency")
+    @classmethod
+    def validate_currencies(cls, v: str) -> str:
+        return _normalize_currency(v)
+
+    @model_validator(mode="after")
+    def currencies_differ(self):
+        # Порівнюємо вже нормалізовані значення ("usd" і "USD" вважаються однаковими)
+        if self.from_currency == self.to_currency:
+            raise ValueError(
+                f"Валюти однакові ({self.from_currency} → {self.to_currency}): "
+                "конвертація не потрібна, сума вже в потрібній валюті."
+            )
+        return self
+
+
+def _normalize_currency(v: str) -> str:
+    """Привести код валюти до стандартного вигляду та перевірити його."""
+    v = v.strip().upper()
+    if v not in SUPPORTED_CURRENCIES:
+        raise ValueError(
+            f"Непідтримувана валюта '{v}'. "
+            f"Доступні: {', '.join(SUPPORTED_CURRENCIES)}"
+        )
+    return v
+
+
+@tool(args_schema=ConvertInput)
+def convert_currency(amount: float, from_currency: str, to_currency: str) -> str:
+    """Конвертувати суму з однієї валюти в іншу за поточним курсом.
+
+    Використовуйте, коли потрібно перерахувати суму в іншу валюту,
+    наприклад, щоб отримати загальну суму коштів в одній валюті
+    після виклику get_balances. Валюти мають відрізнятися.
+
+    Args:
+        amount: Сума (> 0) у валюті from_currency.
+        from_currency: Код валюти, З якої конвертуємо (UAH, USD, EUR).
+        to_currency: Код валюти, В яку конвертуємо (UAH, USD, EUR).
+
+    Returns:
+        Рядок з результатом конвертації та використаним курсом.
+    """
+    # Курси задані відносно гривні, тому конвертуємо через UAH
+    amount_in_uah = amount * EXCHANGE_RATES[from_currency]
+    result = amount_in_uah / EXCHANGE_RATES[to_currency]
+
+    rate = EXCHANGE_RATES[from_currency] / EXCHANGE_RATES[to_currency]
+
+    return (
+        f"{amount:,.2f} {from_currency} = {result:,.2f} {to_currency} "
+        f"(курс: 1 {from_currency} = {rate:.4f} {to_currency})"
+    )
